@@ -1,5 +1,5 @@
 import { backend_base_url } from "../workMode";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useState, useRef } from "react";
 import { useCart } from "../CartContext";
 import { Link, useLocation, useNavigate } from "react-router-dom";
 import axios from "axios";
@@ -22,6 +22,7 @@ const CartPage = () => {
 	const [loadingBkash, setLoadingBkash] = useState(false);
 	const [showPaymentOptionsModal, setShowPaymentOptionsModal] =
 		useState(false);
+	const idempotencyKeyRef = useRef(null);
 
 	// const handleCheckoutClick = () => {
 	// 	setShowPaymentOptionsModal(true);
@@ -68,25 +69,43 @@ const CartPage = () => {
 	// 	}
 	// };
 
+	/***
+	 * If the user changes cart, it's a different order,
+	 * so `idempotencyKey` gets cleared.
+	 * It is there to prevent sending unintentional order request.
+	 */
+	useEffect(() => {
+		idempotencyKeyRef.current = null;
+	}, [cartItems]);
+
 	const handlePayment = async (e) => {
-		// If not authenticated, redirect to "/login"
+		/***
+		 * If not authenticated, redirect to "/login"
+		 * with current path in memory.
+		 */
 		if (!isAuthenticated) {
 			/***
 			 * Once unauthenticated user logs in through /login page, the `login` component can grab `state.from` and
 			 * redirect them back to the `from` route, instead of dumping them onto a generic home page.
 			 */
-			toast.warn("Please login");
+			toast.warn("লগইন করুন!");
 			navigate("/login", { state: { from: location.pathname } });
-
 			// halt any further code execution in the current component,
 			// preventing the private content or API calls from loading.
 			return;
 		}
 
-		// If authenticated, proceed.
 		try {
 			setShowPaymentOptionsModal(false);
 			// setLoadingBkash(true); // Start loading
+
+			/***
+			 * Reuse existing idempotencyKey if this checkout is a retry/double-click;
+			 * otherwise create a new one.
+			 */
+			if (!idempotencyKeyRef.current) {
+				idempotencyKeyRef.current = crypto.randomUUID();
+			}
 
 			const data = {
 				amount: cartTotal,
@@ -96,35 +115,31 @@ const CartPage = () => {
 			};
 			// console.log("invoking pay(), data: ", data);
 
-			try {
-				const response = await apiFetch(
-					`${backend_base_url}/api/order`,
-					{
-						method: "POST",
-						headers: {
-							"content-type": "application/json",
-						},
-						body: JSON.stringify(data),
-					},
-				);
+			const response = await apiFetch(`${backend_base_url}/api/order`, {
+				method: "POST",
+				headers: {
+					"content-type": "application/json",
+					"x-idempotency-key": idempotencyKeyRef.current,
+				},
+				body: JSON.stringify(data),
+			});
 
-				if (response.ok) {
-					const res = await response.json();
-					// console.log("res: ", res);
-					window.location.replace(res.redirectUrl);
-				} else {
-					toast.error("Checkout process error. Please try again.");
-					// dorkar nai. Emni kono info na dekhaleo hobe. User again chekckout korbe
-					// logoutUser();
-				}
-			} catch (error) {
-				console.error(error.message);
-				toast.error("Checkout process error. Please try again.");
+			if (response.ok) {
+				const res = await response.json();
+				// console.log("res: ", res);
+				window.location.replace(res.redirectUrl);
+			} else {
+				toast.error(
+					"চেকআউট প্রোসেসে সমস্যা হয়েছে, পুনরায় চেষ্টা করুন।",
+				);
+				// dorkar nai. Emni kono info na dekhaleo hobe. User again chekckout korbe
+				// logoutUser();
 			}
+
 			// pay(e);
 		} catch (err) {
-			console.error("Payment failed:", err);
-			toast.error("Checkout process error. Please try again.");
+			console.error("Payment failed: ", err);
+			toast.error("চেকআউট প্রোসেসে সমস্যা হয়েছে, পুনরায় চেষ্টা করুন।");
 		}
 	};
 
