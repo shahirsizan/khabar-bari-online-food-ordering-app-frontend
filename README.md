@@ -15,29 +15,24 @@ An online food ordering platform featuring SSLCommerz Payment Gateway, real-time
 ### Functional Features
 
 - **Pay Online:** Users can pay online through `SSLCommerz`.
-- **Download Receipt:** Users can `download order receipts`.
-- **Chat:** `Bidirectional communication` between the client and the store admin.
-- **Online Status Indicator:** `Online Status indicator` in chat to see who's online.
-- **Notification:** `Real-time notification` to notify relevant party about important events.
-- **Control Panel:** `Control panel` for both admin and customers.
-- **Audit Log:** `System-wide` audit logging to keep track of important activities.
-- **Search, Filter & Pagination:** Search, Filter & Pagination implemented `to improve UX`.
-- **Password Reset:** Authenticated users can `reset` their password. Unauthenticated users can reset if they `forget` their password.
-- **Toast Notifications:** Integrated `react-hot-toast` to provide UI feedback.
+- **Download Receipt:** Users can download `order receipts`.
+- **Bidirectional communication:** Clients and the restaurant owner can `chat` with each other. `Online status indicator` enabled.
+- **Notification:** Real-time `notification` to notify relevant party about important events.
+- **Control Panel:** `Control panel` for both the admin and the customers.
+- **Audit Logging:** System-wide `audit logging` for admin to keep track of important activities.
+- **Search, Filter & Pagination :** For better UX.
+- **Password Reset:** Authenticated users can `change` their password. Unauthenticated users can `reset` their forgotten password.
 
 ### Non-Functional Features
 
-- **Type Safety:** TypeScript integrated in order to maintain data consistency and prevent runtime crashes due to type mismatch.
-- **Rate Limiting:** `Sliding-Window Rate limit` to prevent bot attacks.
-- **Dual-Token Authentication (AT/RT):** `Access-Token` paired with `Refresh-Token` to authenticate users.
-- **Role-Based Access Control (RBAC):** `Role based access` for admin and non-admin users.
-- **Background Job:** To ensure the HTTP threads are not blocked and the clients are not kept in a loading state for prolonged period, `heavy backend jobs` such as audit-log generation is offloaded to `asynchronous background workers`.
-- **WebSocket:** To eliminate costly HTTP polling in order to get the latest chats and notifications, `websocket` is utilized.
-- **Search, Filter & Pagination:** Utilized MongoDB `indexing` and limit/skip `pagination` to efficiently serve search results.
-- **Optimized Image Uploads:** To reduce backend server load by uploading multimedia files from the frontend directly to the Cloudinary server, `Valet-Key pattern` is implemented with `pre-signed URLs`
-- **Caching:** Utilized `Redis` to cache hot data like recipe items and password `reset tokens with TTLs` to reduce database read and write overhead.
-- **Email Dispatch:** Integrated `nodemailer` to send emails for `password reset verification link`.
-- **Frontend PDF Generation:** PDF generation delegated to `clients browser` to eliminate server-side rendering overhead.
+- **Throttling:** To prevent bot attacks and to protect system resources, `sliding-window rate limiter` is incorporated.
+- **Idempotency:** `Idempotency key` header and `atomic MongoDB update` are implemented to ensure during online payments, unintentional double-clicks or webhook-retries never create duplicate orders or charge the customer more than once.
+- **Dual-Token Authentication (AT/RT):** For improved security of logged in sessions, `dual-token` authentication consisting of `Access-Tokens` and `Refresh-Tokens` are implemented using JWT.
+- **Role-Based Access Control (RBAC):** To manage multi-tier user roles, `RBAC` is implemented.
+- **Asynchronous Background Jobs:** To prevent prolonged waiting period for users, heavy backend tasks such as audit-log generation is offloaded to `asynchronous background workers` using Redis and BullMQ so that the `HTTP threads` are not blocked.
+- **WebSocket:** To get latest chats and notifications without doing continuous HTTP polling, `Websockets` is utilized.
+- **Caching:** To cache `hot data` in order to reduce database read overhead, `Redis` cache is utilized.
+- **Valet Key:** While uploading multimedia files, in order to reduce backend server load, direct `frontend-to-cloudinary` upload is implemented by implementing `Valet-Key` pattern with `pre-signed URLs`.
 
 ---
 
@@ -53,6 +48,7 @@ An online food ordering platform featuring SSLCommerz Payment Gateway, real-time
 
 - **Runtime:** Node.js, Express.js
 - **Database:** MongoDB
+- **Cache & Message Broker:** Redis
 - **Background Worker:** BullMQ
 - **Real-Time Communication:** Socket.io
 
@@ -61,4 +57,3 @@ An online food ordering platform featuring SSLCommerz Payment Gateway, real-time
 - **Frontend:** Vercel
 - **Backend:** Render
 - **Database:** MongoDB Atlas
-- **Redis & Message Broker:** Upstash Redis

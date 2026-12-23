@@ -1,5 +1,4 @@
 import { RequestHandler } from "express";
-import { nanoid } from "nanoid";
 import "dotenv/config";
 import mongoose from "mongoose";
 import { getIO } from "../utils/io.js";
@@ -15,13 +14,6 @@ import {
 	generateTrxId,
 } from "../utils/orderidAndTrxidGenerator.js";
 
-interface IPopulatedUser {
-	_id: mongoose.Types.ObjectId;
-	name: string;
-	email: string;
-	role: string;
-}
-
 interface InitPaymentRequestBody {
 	amount: number;
 	user: Omit<Partial<IUser>, "password">;
@@ -33,12 +25,136 @@ interface IPNRequestBody {
 	val_id?: string;
 	amount?: string;
 	status?: string;
-	[key: string]: any;
+	[key: string]: unknown;
 }
+
+interface SSLValidateResponse {
+	status: "VALID" | "VALIDATED" | "INVALID_TRANSACTION" | string;
+	tran_id: string;
+	val_id: string;
+	amount: string;
+}
+
+type SettleResult =
+	| { status: "NOT_FOUND" }
+	| { status: "ALREADY_PAID" }
+	| { status: "VALIDATION_FAILED" }
+	| { status: "AMOUNT_MISMATCH" }
+	| { status: "RACE_BLOCKED" }
+	| { status: "SETTLED" };
+
+export type settleOrderType = Omit<IOrder, "userId"> & {
+	userId: Omit<IUser, "password">;
+};
 
 const store_id = process.env.STORE_ID;
 const store_passwd = process.env.STORE_PASS;
 const is_live = false;
+
+/***
+ * Settle order during either `IPN call` phase
+ * or `api/payment/success` phase.
+ */
+async function settleOrderIfValid(
+	tranId: string,
+	valId: string,
+	reqBody: Record<string, unknown>,
+	sourceUrl: string,
+): Promise<SettleResult> {
+	if (!store_id || !store_passwd) {
+		throw new Error("Missing SSLCommerz credentials");
+	}
+
+	const existingOrder = await Order.findOne({ tran_id: tranId }).lean();
+	if (!existingOrder) {
+		return { status: "NOT_FOUND" };
+	}
+
+	if (existingOrder.paid) {
+		return { status: "ALREADY_PAID" };
+	}
+
+	const sslcz = new SSLCommerzPayment(store_id, store_passwd, is_live);
+	const validationResponse: SSLValidateResponse = await sslcz.validate({
+		val_id: valId,
+		store_id,
+		store_passwd,
+	});
+
+	if (!validationResponse || validationResponse.status !== "VALID") {
+		return { status: "VALIDATION_FAILED" };
+	}
+
+	const paidAmount = Number.parseFloat(validationResponse.amount);
+	const expectedAmount = Number.parseFloat(existingOrder.totalAmount);
+	if (
+		Number.isNaN(paidAmount) ||
+		Number.isNaN(expectedAmount) ||
+		paidAmount.toFixed(2) !== expectedAmount.toFixed(2)
+	) {
+		console.error(
+			`Amount mismatch for ${tranId}: paid=${validationResponse.amount}, expected=${existingOrder.totalAmount}`,
+		);
+		return { status: "AMOUNT_MISMATCH" };
+	}
+
+	// Atomic payment status transition: false -> true
+	const settledOrder: settleOrderType | null = await Order.findOneAndUpdate(
+		{ tran_id: tranId, paid: false },
+		{ $set: { paid: true, val_id: valId } },
+		{ new: true },
+	).populate<{ userId: Omit<IUser, "password"> }>("userId", "-password");
+
+	if (!settledOrder) {
+		return { status: "RACE_BLOCKED" };
+	}
+
+	/***
+	 * Push auditlog job into bullMQ.
+	 */
+	await auditQueue.add(
+		"new-audit-log",
+		{
+			userId: settledOrder.userId?._id,
+			userEmail: settledOrder.userId?.email,
+			action: "PLACE_ORDER",
+			targetEntityType: "Order",
+			details: {
+				method: "POST",
+				url: sourceUrl,
+				reqBody,
+				resBody: validationResponse,
+			},
+		},
+		{
+			jobId: `audit-place-order-${settledOrder.tran_id}`,
+			attempts: 3,
+			backoff: { type: "exponential", delay: 1000 },
+		},
+	);
+
+	/***
+	 * Create and send notification for admin.
+	 */
+	const adminUser = await User.findOne({ role: "admin" }).lean();
+	if (adminUser) {
+		const adminNotification = await Notification.create({
+			recipientId: new mongoose.Types.ObjectId(adminUser._id),
+			message: `New order by ${settledOrder.userId.name}`,
+			type: "order",
+			link: `/order/${settledOrder._id.toString()}`,
+			metadata: {
+				orderId: settledOrder._id,
+				status: "Pending",
+			},
+		});
+
+		const io = getIO();
+		io.to("admin_room").emit("new_order_placed", adminNotification);
+	}
+
+	return { status: "SETTLED" };
+}
 
 /***
  * Triggered when user clicks "pay now" button.
@@ -46,7 +162,8 @@ const is_live = false;
  */
 export const sslPaymentInitialize: RequestHandler<
 	{},
-	{ redirectUrl: string } | { message: string },
+	| { redirectUrl: string; orderNumber?: string; idempotent?: boolean }
+	| { message: string },
 	InitPaymentRequestBody,
 	{}
 > = async (req, res) => {
@@ -58,7 +175,13 @@ export const sslPaymentInitialize: RequestHandler<
 			});
 		}
 
+		console.log(
+			"router.post(/order) -> sslPaymentInitialize controller started...",
+		);
+
 		const { amount, user, cartItems } = req.body;
+		const idempotencyKey =
+			req.header("x-idempotency-key")?.trim() || undefined;
 
 		if (
 			!amount ||
@@ -72,30 +195,62 @@ export const sslPaymentInitialize: RequestHandler<
 			});
 		}
 
-		/*** Interface detail
-	 interface InitPaymentRequestBody {
-		amount: number;
-		user: {
-			_id: string;
-			name: string;
-			email: string;
-			phone: string;
-			streetAddress: string;
-			city: string;
-		};
-		cartItems: {
-			id: string;
-			name: string;
-			price: number;
-			desc: string;
-			image: string;
-			quantity: number;
-		}[];
-	}
-	 */
+		/***
+		 * Idempotency guard
+		 */
+		if (idempotencyKey) {
+			const existingOrder = await Order.findOne({
+				userId: user._id,
+				idempotencyKey: idempotencyKey,
+			}).lean();
 
-		// nanoid() -> default size is 21.
-		// const tran_id = nanoid(30);
+			/*** If already paid, abort payment procedure entirely. */
+			if (existingOrder?.paid) {
+				return res.status(409).json({
+					message: "This order has already been paid.",
+				});
+			}
+
+			/***
+			 * If order created with `paid:false` (but halted for some reason),
+			 * redirect user to sslcommerz redirectUrl.
+			 * No need to create another order with `paid:false` as one already exists.
+			 */
+			if (existingOrder?.paymentGatewayUrl) {
+				return res.status(200).json({
+					redirectUrl: existingOrder.paymentGatewayUrl,
+					orderNumber: existingOrder.orderNumber,
+					idempotent: true,
+				});
+			}
+
+			/***
+			 * If no such existing order, just proceede to create one below.
+			 */
+		}
+
+		/*** Interface detail
+	 	interface InitPaymentRequestBody {
+			amount: number;
+			user: {
+				_id: string;
+				name: string;
+				email: string;
+				phone: string;
+				streetAddress: string;
+				city: string;
+			};
+			cartItems: {
+				id: string;
+				name: string;
+				price: number;
+				desc: string;
+				image: string;
+				quantity: number;
+			}[];
+		}
+		 */
+
 		const tran_id = generateTrxId();
 		const data = {
 			total_amount: amount,
@@ -120,42 +275,55 @@ export const sslPaymentInitialize: RequestHandler<
 		};
 
 		/***
-		 * run `ngrok http 5000` in terminal while in `dev` mode.
-		 * Because SSLCommerz requires a public URL to send IPN (Instant Payment Notification) callbacks.
+		 * SSLCommerz requires a public URL to trigger IPN.
+		 * Run `ngrok http 5000` in terminal while in `dev` mode.
 		 */
 
 		const sslcz = new SSLCommerzPayment(store_id, store_passwd, is_live);
 		const apiResponse = await sslcz.init(data);
 		// console.log("apiResponse: ", apiResponse);
 
-		if (apiResponse) {
-			let GatewayPageURL = apiResponse.GatewayPageURL;
-
-			const finalOrder: Partial<IOrder> = {
-				orderNumber: generateOrderNumber(),
-				tran_id: tran_id,
-				totalAmount: `${amount}`,
-				userId: user._id,
-				userName: user.name,
-				userEmail: user.email?.toLowerCase().trim(),
-				phone: user.phone,
-				streetAddress: user.streetAddress,
-				city: user.city,
-				cartProducts: cartItems,
-				paid: false,
-			};
-
-			const result = await Order.create(finalOrder);
-			console.log(`router.post("/order",...) -> result: `, result);
-
-			res.status(200).json({ redirectUrl: GatewayPageURL });
-			return;
+		if (!apiResponse?.GatewayPageURL) {
+			return res.status(502).json({
+				message: "Payment gateway did not return a redirect URL.",
+			});
 		}
+
+		let GatewayPageURL = apiResponse.GatewayPageURL;
+
+		const finalOrder: Partial<IOrder> = {
+			orderNumber: generateOrderNumber(),
+			tran_id: tran_id,
+			val_id: undefined,
+			paymentGatewayUrl: GatewayPageURL,
+			idempotencyKey: idempotencyKey,
+			totalAmount: `${amount}`,
+			userId: user._id,
+			userName: user.name,
+			userEmail: user.email?.toLowerCase().trim(),
+			phone: user.phone,
+			streetAddress: user.streetAddress,
+			city: user.city,
+			cartProducts: cartItems,
+			paid: false,
+		};
+
+		/***
+		 * Store initial order in DB with `paid : false`
+		 * only to be resolved by IPN call later.
+		 */
+		const result = await Order.create(finalOrder);
+		// console.log(`router.post("/order",...) -> result: `, result);
+		console.log("sslPaymentInitialize controller done!");
+
+		return res.status(200).json({
+			redirectUrl: GatewayPageURL,
+			orderNumber: finalOrder.orderNumber,
+		});
 	} catch (error: unknown) {
 		if (error instanceof Error) {
 			console.log("sslPaymentInitialize() error ", error.message);
 		}
-		console.log("sslPaymentInitialize() error: ", error);
 		return res.status(500).json({
 			message: "একটি সমস্যা হয়েছে। পুনরায় চেষ্টা করুন!",
 		});
@@ -177,7 +345,7 @@ export const sslPaymentIPN: RequestHandler<
 	{}
 > = async (req, res) => {
 	try {
-		console.log("/payment/ipn called by sslcommerz");
+		console.log("/payment/ipn -> sslPaymentIPN called by sslcommerz");
 
 		/***
          * console.log("req.body: ", req.body);
@@ -222,203 +390,228 @@ export const sslPaymentIPN: RequestHandler<
 			return res.status(200).send("tran_id / val_id missing");
 		}
 
+		const result = await settleOrderIfValid(
+			tran_id,
+			val_id,
+			req.body,
+			"/api/payment/ipn",
+		);
+
+		switch (result.status) {
+			case "NOT_FOUND":
+				return res.status(200).send("Order not found");
+			case "ALREADY_PAID":
+				return res
+					.status(200)
+					.send("IPN already processed (idempotent)");
+			case "VALIDATION_FAILED":
+				return res.status(200).send("Payment validation failed");
+			case "AMOUNT_MISMATCH":
+				return res.status(200).send("Amount mismatch detected");
+			case "RACE_BLOCKED":
+				return res
+					.status(200)
+					.send("Order execution race condition blocked.");
+			case "SETTLED":
+				return res.status(200).send("IPN Processed Successfully");
+		}
+
 		/***
 		 * Idempotency guard: Skip if already processed and already paid
 		 * 1. Fetch order from DB first
 		 * 2. If order.paid === true, it immediately returns HTTP 200 to prevent duplicate database
 		 * writes or duplicate notifications.
 		 */
-		const orderObj = await Order.findOne({
-			tran_id: tran_id,
-			paid: false,
-		}).lean();
+		// const orderObj = await Order.findOne({
+		// 	tran_id: tran_id,
+		// 	paid: false,
+		// }).lean();
 
-		if (!orderObj) {
-			console.error(`IPN Error: No order found for tran_id: ${tran_id}`);
-			return res.status(200).send("Order not found");
-		}
+		// if (!orderObj) {
+		// 	console.error(`IPN Error: No order found for tran_id: ${tran_id}`);
+		// 	return res.status(200).send("Order not found");
+		// }
 
-		const sslcz = new SSLCommerzPayment(store_id, store_passwd, is_live);
-		const response: {
-			status: "VALID" | "VALIDATED" | "INVALID_TRANSACTION";
-			tran_id: string;
-			val_id: string;
-			amount: string;
-		} = await sslcz.validate({
-			val_id,
-			store_id: store_id,
-			store_passwd: store_passwd,
-		});
+		// const sslcz = new SSLCommerzPayment(store_id, store_passwd, is_live);
+		// const response: {
+		// 	status: "VALID" | "VALIDATED" | "INVALID_TRANSACTION";
+		// 	tran_id: string;
+		// 	val_id: string;
+		// 	amount: string;
+		// } = await sslcz.validate({
+		// 	val_id,
+		// 	store_id: store_id,
+		// 	store_passwd: store_passwd,
+		// });
 
-		if (
-			response &&
-			(response.status === "VALID" || response.status === "VALIDATED")
-		) {
-			/***
-             *  console.log(
-                    `router.post("/payment/ipn",...) -> response: `,
-                    response,
-                );
-             * response:  {
-                    👉status: 'VALID',
-                    tran_date: '2026-06-14 15:18:29',
-                    👉tran_id: 'wZr9Dxy4oiaIvq2fZ7oKxIbcUkxlFA',
-                    👉val_id: '260614151839MOgiSqKwPnQ4kR2',
-                    👉amount: '300.00',
-                    👉store_amount: '292.5',
-                    currency: 'BDT',
-                    bank_tran_id: '260614151839soRgpuAh1WSYBkr',
-                    card_type: 'BKASH-BKash',
-                    card_no: '',
-                    👉card_issuer: 'BKash Mobile Banking',
-                    card_brand: 'MOBILEBANKING',
-                    card_category: 'MOBILE',
-                    card_sub_brand: '',
-                    card_issuer_country: 'Bangladesh',
-                    card_issuer_country_code: 'BD',
-                    currency_type: 'BDT',
-                    currency_amount: '300.00',
-                    currency_rate: '1.0000',
-                    base_fair: '0.00',
-                    value_a: '',
-                    value_b: '',
-                    value_c: '',
-                    value_d: '',
-                    emi_instalment: '0',
-                    emi_amount: '0.00',
-                    emi_description: '',
-                    emi_issuer: 'BKash Mobile Banking',
-                    account_details: '',
-                    risk_title: 'Safe',
-                    risk_level: '0',
-                    discount_percentage: '0',
-                    discount_amount: '0.00',
-                    discount_remarks: '',
-                    APIConnect: 'DONE',
-                    validated_on: '2026-06-14 15:18:39',
-                    gw_version: '',
-                    offer_avail: 1,
-                    card_ref_id: 'dc1da4f52669828139e81ef5eb0f48a5a99ea054a131e00a562887d455417dd915',
-                    isTokeizeSuccess: 0,
-                    campaign_code: ''
-                    }
-             */
+		// if (
+		// 	response &&
+		// 	(response.status === "VALID" || response.status === "VALIDATED")
+		// ) {
+		// 	/***
+		//      *  console.log(
+		//             `router.post("/payment/ipn",...) -> response: `,
+		//             response,
+		//         );
+		//      * response:  {
+		//             👉status: 'VALID',
+		//             tran_date: '2026-06-14 15:18:29',
+		//             👉tran_id: 'wZr9Dxy4oiaIvq2fZ7oKxIbcUkxlFA',
+		//             👉val_id: '260614151839MOgiSqKwPnQ4kR2',
+		//             👉amount: '300.00',
+		//             👉store_amount: '292.5',
+		//             currency: 'BDT',
+		//             bank_tran_id: '260614151839soRgpuAh1WSYBkr',
+		//             card_type: 'BKASH-BKash',
+		//             card_no: '',
+		//             👉card_issuer: 'BKash Mobile Banking',
+		//             card_brand: 'MOBILEBANKING',
+		//             card_category: 'MOBILE',
+		//             card_sub_brand: '',
+		//             card_issuer_country: 'Bangladesh',
+		//             card_issuer_country_code: 'BD',
+		//             currency_type: 'BDT',
+		//             currency_amount: '300.00',
+		//             currency_rate: '1.0000',
+		//             base_fair: '0.00',
+		//             value_a: '',
+		//             value_b: '',
+		//             value_c: '',
+		//             value_d: '',
+		//             emi_instalment: '0',
+		//             emi_amount: '0.00',
+		//             emi_description: '',
+		//             emi_issuer: 'BKash Mobile Banking',
+		//             account_details: '',
+		//             risk_title: 'Safe',
+		//             risk_level: '0',
+		//             discount_percentage: '0',
+		//             discount_amount: '0.00',
+		//             discount_remarks: '',
+		//             APIConnect: 'DONE',
+		//             validated_on: '2026-06-14 15:18:39',
+		//             gw_version: '',
+		//             offer_avail: 1,
+		//             card_ref_id: 'dc1da4f52669828139e81ef5eb0f48a5a99ea054a131e00a562887d455417dd915',
+		//             isTokeizeSuccess: 0,
+		//             campaign_code: ''
+		//             }
+		//      */
 
-			const { status, tran_id, val_id, amount } = response;
+		// 	const { status, tran_id, val_id, amount } = response;
 
-			/***
-			 * Check if `paid amount` matches expected amount. 
-				If not, we mark the order as `paid: false` and return early.
-			 */
-			const paidAmount = parseFloat(amount);
-			const expectedAmount = parseFloat(orderObj.totalAmount);
-			if (paidAmount.toFixed(2) !== expectedAmount.toFixed(2)) {
-				console.error(`paidAmount and expectedAmount don't match`);
-				return res.status(200).send("Amount mismatch detected");
-			}
+		// 	/***
+		// 	 * Check if `paid amount` matches expected amount.
+		// 		If not, we mark the order as `paid: false` and return early.
+		// 	 */
+		// 	const paidAmount = parseFloat(amount);
+		// 	const expectedAmount = parseFloat(orderObj.totalAmount);
+		// 	if (paidAmount.toFixed(2) !== expectedAmount.toFixed(2)) {
+		// 		console.error(`paidAmount and expectedAmount don't match`);
+		// 		return res.status(200).send("Amount mismatch detected");
+		// 	}
 
-			/***
-			 * All validation completed.
-			 * Update DB entry as `paid: true`
-			 * and get the updated document with user info embedded
-			 */
-			const orderObjWithUser = await Order.findOneAndUpdate(
-				{ tran_id: tran_id, paid: false },
-				{ $set: { paid: true } },
-				{ new: true },
-				/***
-				 * Returns the modified document instead of the original
-				 */
-			).populate<{ userId: IPopulatedUser }>("userId", "name email role");
-			/***
-			 * By default, TS only expects a simple ID string. When we use .populate(), Mongoose changes
-			 * that ID into a full sub-object at runtime. TS does not know this happened, so it will throw
-			 * errors if we try to read properties inside it.
-			 * The solution: We pass the populated object type directly inside the populate() method
-			 */
+		// 	/***
+		// 	 * All validation completed.
+		// 	 * Update DB entry as `paid: true`
+		// 	 * and get the updated document with user info embedded
+		// 	 */
+		// 	const orderObjWithUser = await Order.findOneAndUpdate(
+		// 		{ tran_id: tran_id, paid: false },
+		// 		{ $set: { paid: true } },
+		// 		{ new: true },
+		// 		/***
+		// 		 * Returns the modified document instead of the original
+		// 		 */
+		// 	).populate<{ userId: IPopulatedUser }>("userId", "name email role");
+		// 	/***
+		// 	 * By default, TS only expects a simple ID string. When we use .populate(), Mongoose changes
+		// 	 * that ID into a full sub-object at runtime. TS does not know this happened, so it will throw
+		// 	 * errors if we try to read properties inside it.
+		// 	 * The solution: We pass the populated object type directly inside the populate() method
+		// 	 */
 
-			if (!orderObjWithUser) {
-				return res
-					.status(200)
-					.send(
-						"Order execution race condition blocked successfully.",
-					);
-			}
+		// 	if (!orderObjWithUser) {
+		// 		return res
+		// 			.status(200)
+		// 			.send(
+		// 				"Order execution race condition blocked successfully.",
+		// 			);
+		// 	}
 
-			/***
-				 * orderObjWithUser:
-				 * {
-					"_id": "65a1234b56c7890123def456",
-					"tran_id": "TXN_987654321",
-					"totalAmount": 149.99,
-					"status": "paid",
-					"userId": {
-						"_id": "65b9876f54e3210987abc654",
-						"name": "John Doe",
-						"email": "johndoe@gmail.com"
-					},
-					"createdAt": "2026-03-31T10:00:00.000Z",
-					"updatedAt": "2026-03-31T10:05:00.000Z",
-					"__v": 0
-					}
-				 */
+		// 	/***
+		// 		 * orderObjWithUser:
+		// 		 * {
+		// 			"_id": "65a1234b56c7890123def456",
+		// 			"tran_id": "TXN_987654321",
+		// 			"totalAmount": 149.99,
+		// 			"status": "paid",
+		// 			"userId": {
+		// 				"_id": "65b9876f54e3210987abc654",
+		// 				"name": "John Doe",
+		// 				"email": "johndoe@gmail.com"
+		// 			},
+		// 			"createdAt": "2026-03-31T10:00:00.000Z",
+		// 			"updatedAt": "2026-03-31T10:05:00.000Z",
+		// 			"__v": 0
+		// 			}
+		// 		 */
 
-			/***
-			 * Time to audit log the successful payment. But because our existing logging middleware
-			 * doesn't have access to the `req` and `res` objects during this server-server webhook context,
-			 * we will manually enqueue new log entry to bullmq through Redis for async processing.
-			 */
-			await auditQueue.add("new-audit-log", {
-				userId: orderObjWithUser.userId?._id,
-				userEmail: orderObjWithUser.userId?.email,
-				action: "PLACE_ORDER",
-				targetEntityType: "Order",
-				details: {
-					method: "POST",
-					url: "/api/payment/ipn",
-					reqBody: req.body,
-					resBody: response,
-				},
-				// Below fields are `default` from mongoose schema
-				// ipAddress:,
-				// userAgent:,
-			});
+		// 	/***
+		// 	 * Time to audit log the successful payment. But because our existing logging middleware
+		// 	 * doesn't have access to the `req` and `res` objects during this server-server webhook context,
+		// 	 * we will manually enqueue new log entry to bullmq through Redis for async processing.
+		// 	 */
+		// 	await auditQueue.add("new-audit-log", {
+		// 		userId: orderObjWithUser.userId?._id,
+		// 		userEmail: orderObjWithUser.userId?.email,
+		// 		action: "PLACE_ORDER",
+		// 		targetEntityType: "Order",
+		// 		details: {
+		// 			method: "POST",
+		// 			url: "/api/payment/ipn",
+		// 			reqBody: req.body,
+		// 			resBody: response,
+		// 		},
+		// 		// Below fields are `default` from mongoose schema
+		// 		// ipAddress:,
+		// 		// userAgent:,
+		// 	});
 
-			/***
-			 * Notify admin for a new order.
-			 */
-			const adminUser = await User.findOne({ role: "admin" }).lean();
-			if (adminUser) {
-				const adminNotification = await Notification.create({
-					recipientId: new mongoose.Types.ObjectId(adminUser._id),
-					message: `New order by ${orderObjWithUser.userName}`,
-					type: "order",
-					link: `/order/${orderObjWithUser._id.toString()}`,
-					metadata: {
-						orderId: orderObj._id,
-						status: "Pending",
-					},
-				});
+		// 	/***
+		// 	 * Notify admin for a new order.
+		// 	 */
+		// 	const adminUser = await User.findOne({ role: "admin" }).lean();
+		// 	if (adminUser) {
+		// 		const adminNotification = await Notification.create({
+		// 			recipientId: new mongoose.Types.ObjectId(adminUser._id),
+		// 			message: `New order by ${orderObjWithUser.userName}`,
+		// 			type: "order",
+		// 			link: `/order/${orderObjWithUser._id.toString()}`,
+		// 			metadata: {
+		// 				orderId: orderObj._id,
+		// 				status: "Pending",
+		// 			},
+		// 		});
 
-				// Dispatch notification
-				const io = getIO();
-				io.to("admin_room").emit("new_order_placed", adminNotification);
-			}
+		// 		// Dispatch notification
+		// 		const io = getIO();
+		// 		io.to("admin_room").emit("new_order_placed", adminNotification);
+		// 	}
 
-			// Success response to SSLCommerz
-			return res.status(200).send("IPN Processed Successfully");
-		} else {
-			/***
-			 * In case of failed validation, Instead of deleting, we keep the record for
-			 * audit purpose with payment status "false" as it is already marked as "false"
-			 */
-			return res.status(200).send("Payment validation failed");
-		}
+		// 	// Success response to SSLCommerz
+		// 	return res.status(200).send("IPN Processed Successfully");
+		// } else {
+		// 	/***
+		// 	 * In case of failed validation, Instead of deleting, we keep the record for
+		// 	 * audit purpose with payment status "false" as it is already marked as "false"
+		// 	 */
+		// 	return res.status(200).send("Payment validation failed");
+		// }
 	} catch (error: unknown) {
 		if (error instanceof Error) {
 			console.log("sslPaymentIPN() error ", error.message);
 		}
-		console.log("sslPaymentIPN() error: ", error);
 		return res.status(500).json("Problem while processing sslPaymentIPN");
 	}
 };
@@ -437,21 +630,38 @@ export const sslPaymentIPN: RequestHandler<
 export const sslCommerzSuccess: RequestHandler<
 	{ tranId: string },
 	{},
-	{},
+	{ val_id?: string; tran_id?: string; [key: string]: unknown },
 	{}
 > = async (req, res) => {
 	try {
 		const { tranId } = req.params;
+		const valId =
+			typeof req.body?.val_id === "string" ? req.body.val_id : undefined;
 		console.log("/payment/success/:tranId called");
+		// console.log("/payment/success/:tranId req body: ", req.body);
+
+		/***
+		 * Settle order now
+		 * if not already done in `IPN call` phase.
+		 *
+		 */
+		if (valId) {
+			await settleOrderIfValid(
+				tranId,
+				valId,
+				req.body,
+				`/api/payment/success/${tranId}`,
+			);
+		}
+
 		return res.redirect(
 			303,
 			`${frontend_base_url}/success?tranId=${tranId}`,
 		);
 	} catch (error: unknown) {
 		if (error instanceof Error) {
-			console.log("sslCommerzSuccess() error ", error.message);
+			console.log("sslCommerzSuccess() error: ", error.message);
 		}
-		console.log("sslCommerzSuccess() error: ", error);
 		return res
 			.status(500)
 			.json({ message: "Problem while processing sslCommerzSuccess()" });
@@ -491,7 +701,11 @@ export const sslCommerzFail: RequestHandler<
 
 export const sslCommerzPaymentStatusPolling: RequestHandler<
 	{ tranId: string },
-	| { message: string; paid: boolean; orderDetail: any | null }
+	| {
+			message: string;
+			paid: boolean;
+			orderDetail: Record<string, unknown> | null;
+	  }
 	| { message: string },
 	{},
 	{}
@@ -521,7 +735,9 @@ export const sslCommerzPaymentStatusPolling: RequestHandler<
 		}
 
 		res.status(200).json({
-			message: "Order placed successfully!",
+			message: order.paid
+				? "Order placed successfully!"
+				: "Payment confirmation pending...",
 			paid: order.paid,
 			orderDetail: order.paid ? order : null,
 		});
@@ -529,7 +745,6 @@ export const sslCommerzPaymentStatusPolling: RequestHandler<
 		if (error instanceof Error) {
 			console.log("/payment/status/:tranId Error: ", error.message);
 		}
-		console.log("/payment/status/:tranId Error: ", error);
 		return res
 			.status(500)
 			.json({ message: "/payment/status/:tranId Error: " });
