@@ -299,11 +299,6 @@ export const sslPaymentInitialize: RequestHandler<
 			idempotencyKey: idempotencyKey,
 			totalAmount: `${amount}`,
 			userId: user._id,
-			userName: user.name,
-			userEmail: user.email?.toLowerCase().trim(),
-			phone: user.phone,
-			streetAddress: user.streetAddress,
-			city: user.city,
 			cartProducts: cartItems,
 			paid: false,
 		};
