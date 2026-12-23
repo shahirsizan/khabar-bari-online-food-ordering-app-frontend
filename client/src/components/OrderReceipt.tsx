@@ -112,7 +112,7 @@ const OrderReceipt = ({ orderDetail, receiptRef }: IOrderReceiptProps) => {
 						<p className="text-xs md:text-sm text-gray-600">নাম</p>
 
 						<p className="text-xs md:text-sm font-semibold">
-							{orderDetail.userName}
+							{orderDetail.userId.name}
 						</p>
 					</div>
 
@@ -133,7 +133,8 @@ const OrderReceipt = ({ orderDetail, receiptRef }: IOrderReceiptProps) => {
 					</p>
 
 					<p className="text-xs md:text-sm font-semibold">
-						{orderDetail.streetAddress}, {orderDetail.city}
+						{orderDetail.userId.streetAddress},{" "}
+						{orderDetail.userId.city}
 					</p>
 				</div>
 
@@ -141,7 +142,7 @@ const OrderReceipt = ({ orderDetail, receiptRef }: IOrderReceiptProps) => {
 					<p className="text-xs md:text-sm text-gray-600">যোগাযোগ</p>
 
 					<p className="text-xs md:text-sm font-semibold">
-						{orderDetail.phone}
+						{orderDetail.userId.phone}
 					</p>
 				</div>
 

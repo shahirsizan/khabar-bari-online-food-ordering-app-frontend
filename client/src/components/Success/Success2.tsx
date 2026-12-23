@@ -10,22 +10,27 @@ import { toast } from "react-toastify";
 
 export interface IOrderDetail {
 	_id: string;
+	userId: {
+		// _id: mongoose.Types.ObjectId;
+		name: string;
+		email: string;
+		phone: string;
+		streetAddress: string;
+		city: string;
+		role: "user" | "admin";
+	};
 	tran_id: string;
 	orderNumber: string;
 	totalAmount: string;
-	userName: string;
-	userEmail: string;
-	phone: string;
-	streetAddress: string;
-	city: string;
+	paid: boolean;
+	status: "Pending" | "Preparing" | "Dispatched" | "Delivered" | "All";
 	cartProducts: {
 		id: string;
 		name: string;
 		price: number;
 		quantity: number;
 	}[];
-	paid: boolean;
-	[key: string]: any;
+	[key: string]: unknown;
 }
 
 const Success2: React.FC<{}> = () => {

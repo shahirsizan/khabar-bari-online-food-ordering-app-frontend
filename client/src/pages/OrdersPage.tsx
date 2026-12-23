@@ -17,16 +17,24 @@ interface ICartProduct {
 	quantity: number;
 }
 
-interface IOrderFrontend {
+interface IOrderDetail {
 	_id: string;
-	orderNumber: string;
+	userId: {
+		name: string;
+		email: string;
+		phone: string;
+		streetAddress: string;
+		city: string;
+		role: "user" | "admin";
+	};
 	tran_id: string;
+	orderNumber: string;
 	totalAmount: string;
-	userEmail: string;
-	cartProducts: ICartProduct[];
 	paid: boolean;
-	status: "Pending" | "Preparing" | "Dispatched" | "Delivered";
+	status: "Pending" | "Preparing" | "Dispatched" | "Delivered" | "All";
+	cartProducts: ICartProduct[];
 	createdAt: string;
+	[key: string]: unknown;
 }
 
 const OrdersPage: React.FC = () => {
@@ -38,7 +46,7 @@ const OrdersPage: React.FC = () => {
 		Delivered: "Delivered",
 	} as const;
 
-	const [orders, setOrders] = useState<IOrderFrontend[]>([]);
+	const [orders, setOrders] = useState<IOrderDetail[]>([]);
 	const [isLoading, setIsLoading] = useState<boolean>(true);
 	const { isAdmin } = useUserContext();
 
@@ -74,7 +82,7 @@ const OrdersPage: React.FC = () => {
 						order._id === orderId
 							? {
 									...order,
-									status: changedStatus as IOrderFrontend["status"],
+									status: changedStatus as IOrderDetail["status"],
 								}
 							: order,
 					),
@@ -129,6 +137,8 @@ const OrdersPage: React.FC = () => {
 							totalOrders: total,
 						});
 					 */
+					console.log(res.currentPageOrders);
+
 					setOrders(res.currentPageOrders);
 					setTotalPages(res.totalPages);
 				}
@@ -165,8 +175,8 @@ const OrdersPage: React.FC = () => {
 						type="text"
 						placeholder={
 							isAdmin
-								? "Search by TrxId, OrderID or Email..."
-								: "Search by TrxId or OrderID..."
+								? "TrxId, OrderID, Email..."
+								: "TrxId, OrderID..."
 						}
 						value={searchTerm}
 						onChange={(e) => {
@@ -239,7 +249,7 @@ const OrdersPage: React.FC = () => {
 
 								<div className="flex gap-2 items-center mb-1">
 									<div className="grow font-semibold text-sm text-gray-800">
-										{order.userEmail}
+										{order.userId.email}
 									</div>
 
 									<div className="text-gray-600">
