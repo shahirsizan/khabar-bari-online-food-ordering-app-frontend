@@ -3,6 +3,7 @@ import { Notification } from "../model/NotificationModel.js";
 import { IOrder, Order, OrderStatusType } from "../model/orderModel.js";
 import { getIO } from "../utils/io.js";
 import { RequestHandler } from "express";
+import { IUser, User } from "../model/userModel.js";
 
 export const getOrders: RequestHandler<
 	{},
@@ -21,17 +22,11 @@ export const getOrders: RequestHandler<
 			return res.status(401).json({ message: "User not authenticated." });
 		}
 
-		const { email, role } = req.user;
-
-		/***
-		 * Get query params: page, limit, search (for email/orderID), status.
-		 */
+		const { _id, email, role } = req.user;
 		const { page = "1", limit = "10", search, status } = req.query;
-
-		/***
-		 *  Build query object.
-		 */
 		let queryObj: any = {};
+
+		// console.log("req.user: ", req.user, "; req.query: ", req.query);
 
 		/***
 		 * ⚠️Caution:
@@ -40,16 +35,16 @@ export const getOrders: RequestHandler<
 		 */
 		if (role !== "admin") {
 			/***
-			 * Non-admin users email is automatically embedded into queryObj.
-			 * So no matter what they search in the searchbar,
-			 * only the orders that contain their email as `userEmail` will be shown.
-			 * For admin, since there will be no embedded `userEmail` in the query,
-			 * his search will cover orders from all emails.
+			 * Non-admin users `userId` is automatically embedded into queryObj.
+			 * So no matter what they search for,
+			 * only the orders that contain their `userId` will be shown.
+			 * For admin, since there will be no specific `userId` embedded in the query,
+			 * admins search will cover orders from all ids.
 			 */
-			queryObj.userEmail = email;
+			queryObj.userId = _id;
 		}
 
-		if (search) {
+		if (search && search.trim()) {
 			/***
 			 * Admins can search by email or order ID
 			 */
@@ -61,9 +56,11 @@ export const getOrders: RequestHandler<
 			});
 
 			// Partial search on user email
-			searchConditions.push({
-				userEmail: { $regex: search, $options: "i" },
-			});
+			const userIds = await User.find({
+				email: { $regex: search.trim(), $options: "i" },
+			}).distinct("_id");
+
+			searchConditions.push({ userId: { $in: userIds } });
 
 			// Partial search on trxid
 			searchConditions.push({
@@ -86,6 +83,9 @@ export const getOrders: RequestHandler<
 		const skip = (parseInt(page) - 1) * parseInt(limit);
 
 		const orders = await Order.find(queryObj)
+			.populate<{
+				userId: Omit<IUser, "password">;
+			}>("userId", "-password")
 			.sort({ createdAt: -1 })
 			.skip(skip)
 			.limit(parseInt(limit));
@@ -124,7 +124,9 @@ export const getOrder: RequestHandler<
 		const { email, role } = req.user;
 		const { id } = req.params;
 
-		const order = (await Order.findById(id)) as IOrder | null;
+		const order = await Order.findById(id).populate<{
+			userId: Omit<IUser, "password">;
+		}>("userId", "-password");
 
 		if (!order) {
 			return res.status(404).json({ message: "Order not found" });
@@ -133,7 +135,7 @@ export const getOrder: RequestHandler<
 		// Security: authorization check
 		// admins can see everything. SO if "admin", bypass the check and return the response anyways.
 		// For regular users, check if the orders `userEmail` and the requestors `email` match or not.
-		if (role !== "admin" && order.userEmail !== email) {
+		if (role !== "admin" && order.userId.email !== email) {
 			return res.status(403).json({
 				message:
 					"Unauthorized: You do not have permission to view this order.",
